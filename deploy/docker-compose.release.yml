@@ -1,0 +1,74 @@
+name: ${MUTEKI_COMPOSE_PROJECT:-muteki}
+
+services:
+  runner:
+    image: ${MUTEKI_WEB_IMAGE:?set the exact versioned MUTEKI_WEB_IMAGE}
+    entrypoint: ["/bin/sh", "-c", "/usr/local/bin/node /usr/local/bin/web-proxy.js & exec /opt/muteki/bin/muteki-server runner \"$@\"", "--"]
+    command: ["--state-dir", "${MUTEKI_HOST_DATA_ROOT}/state"]
+    restart: unless-stopped
+    stop_signal: SIGINT
+    ports:
+      - "${MUTEKI_WEB_BIND:-127.0.0.1}:${MUTEKI_WEB_PORT:-3101}:3101"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${MUTEKI_HOST_DATA_ROOT:?set MUTEKI_HOST_DATA_ROOT to an absolute host path}:${MUTEKI_HOST_DATA_ROOT}
+      - /run/desktop/mnt/host/f/MUteki/runtime/bin/node:/usr/local/bin/node:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/bin/web-proxy.js:/usr/local/bin/web-proxy.js:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/codex:/usr/local/lib/node_modules/@openai/codex:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/pi-coding-agent:/usr/local/lib/node_modules/@earendil-works/pi-coding-agent:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/muteki-server-writeup-stream:/opt/muteki/bin/muteki-server:ro
+    environment:
+      MUTEKI_STATE_DIR: ${MUTEKI_HOST_DATA_ROOT}/state
+      MUTEKI_CONTROL_BIND: 0.0.0.0
+      MUTEKI_CONTROL_CONNECT_HOST: runner
+      MUTEKI_WORKER_NETWORK: ${MUTEKI_WORKER_NETWORK:-${COMPOSE_PROJECT_NAME:-muteki}_web_net}
+      MUTEKI_WORKER_IMAGE: ${MUTEKI_WORKER_IMAGE:?set the exact versioned MUTEKI_WORKER_IMAGE}
+      MUTEKI_CODEX_BIN: /usr/local/lib/node_modules/@openai/codex/bin/codex.js
+      MUTEKI_PI_BIN: /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [worker]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--unix-socket", "${MUTEKI_HOST_DATA_ROOT}/state/runner/control.sock", "http://localhost/v1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  web:
+    image: ${MUTEKI_WEB_IMAGE:?set the exact versioned MUTEKI_WEB_IMAGE}
+    restart: unless-stopped
+    volumes:
+      - ${MUTEKI_HOST_DATA_ROOT:?set MUTEKI_HOST_DATA_ROOT to an absolute host path}:${MUTEKI_HOST_DATA_ROOT}
+      - ${MUTEKI_HOST_DATA_ROOT}/state/runner:${MUTEKI_HOST_DATA_ROOT}/state/runner:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/bin/node:/usr/local/bin/node:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/codex:/usr/local/lib/node_modules/@openai/codex:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/pi-coding-agent:/usr/local/lib/node_modules/@earendil-works/pi-coding-agent:ro
+      - /run/desktop/mnt/host/f/MUteki/runtime/muteki-server-writeup-stream:/opt/muteki/bin/muteki-server:ro
+    depends_on:
+      runner:
+        condition: service_healthy
+    environment:
+      MUTEKI_DEPLOYMENT_MODE: compose
+      MUTEKI_INSTALL_ROOT: ${MUTEKI_HOST_DATA_ROOT}/install
+      MUTEKI_STATE_DIR: ${MUTEKI_HOST_DATA_ROOT}/state
+      MUTEKI_UI_HOST: 0.0.0.0
+      MUTEKI_API_PORT: "8100"
+      MUTEKI_UI_PORT: "3101"
+      MUTEKI_WEB_PASSWORD: ${MUTEKI_WEB_PASSWORD:?set MUTEKI_WEB_PASSWORD}
+      MUTEKI_RUNNER_SOCKET: ${MUTEKI_HOST_DATA_ROOT}/state/runner/control.sock
+      MUTEKI_WORKER_NETWORK: ${MUTEKI_WORKER_NETWORK:-${COMPOSE_PROJECT_NAME:-muteki}_web_net}
+      MUTEKI_WORKER_IMAGE: ${MUTEKI_WORKER_IMAGE:?set the exact versioned MUTEKI_WORKER_IMAGE}
+      MUTEKI_CODEX_BIN: /usr/local/lib/node_modules/@openai/codex/bin/codex.js
+      MUTEKI_PI_BIN: /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [worker]
+    healthcheck:
+      test: ["CMD-SHELL", "scheme=http; [ -n \"$$MUTEKI_WEB_TLS_CERT\" ] && scheme=https; curl -fkSs \"$$scheme://127.0.0.1:$${MUTEKI_UI_PORT:-3101}/api/health\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+networks:
+  worker:
+    name: ${MUTEKI_WORKER_NETWORK:-${COMPOSE_PROJECT_NAME:-muteki}_web_net}

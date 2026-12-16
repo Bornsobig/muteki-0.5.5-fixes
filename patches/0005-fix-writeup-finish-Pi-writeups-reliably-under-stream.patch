@@ -1,0 +1,67 @@
+From 9a4c05fc7e8e3f9759d4e1952ad49a22683f5483 Mon Sep 17 00:00:00 2001
+From: Bornsobig <Bornsobig@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:26:37 +0800
+Subject: [PATCH 5/6] fix(writeup): finish Pi writeups reliably under streaming
+ load
+
+Coalesce Pi text deltas before persisting the growing answer/event trail and release the run delete lock before emitting projected events. This avoids excessive per-token write amplification and lock contention that could leave a writeup stuck after partial Markdown had already streamed.
+
+Validated with run-0015: a 32,504-character AI writeup completed and was attached to the report.
+---
+ crates/server/src/runs/followup.rs           |  1 +
+ crates/server/src/runs/followup/transport.rs | 17 ++++++++++++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/crates/server/src/runs/followup.rs b/crates/server/src/runs/followup.rs
+index bd1a6c4..df7bcb3 100644
+--- a/crates/server/src/runs/followup.rs
++++ b/crates/server/src/runs/followup.rs
+@@ -116,6 +116,7 @@ impl Job {
+             .store
+             .put(JOBS, &self.id, &row)
+             .map_err(storage)?;
++        drop(_lock);
+         emit_event(
+             &self.state,
+             &self.run,
+diff --git a/crates/server/src/runs/followup/transport.rs b/crates/server/src/runs/followup/transport.rs
+index 9e36ecb..53aa72b 100644
+--- a/crates/server/src/runs/followup/transport.rs
++++ b/crates/server/src/runs/followup/transport.rs
+@@ -615,6 +615,8 @@ async fn pi(
+     let _errors = Bridge(errors.abort_handle());
+     let mut observer = usage::Observer::new(&job.id, &job.kind);
+     let mut text = String::new();
++    let mut pending_delta = String::new();
++    let mut last_delta_flush = std::time::Instant::now();
+     while let Some(line) = lines.next_line().await? {
+         job.budget(settings)?;
+         observer.container(&job.state, &job.run, spec, &line)?;
+@@ -636,10 +638,23 @@ async fn pi(
+         {
+             if let Some(delta) = event["assistantMessageEvent"]["delta"].as_str() {
+                 text.push_str(delta);
+-                job.publish("followup.delta", json!({"text":delta})).await?;
++                pending_delta.push_str(delta);
++                if pending_delta.len() >= 2048
++                    || last_delta_flush.elapsed() >= std::time::Duration::from_millis(250)
++                {
++                    job.publish("followup.delta", json!({"text":pending_delta}))
++                        .await?;
++                    pending_delta.clear();
++                    last_delta_flush = std::time::Instant::now();
++                }
+             }
+         }
+         if event["type"] == "agent_end" {
++            if !pending_delta.is_empty() {
++                job.publish("followup.delta", json!({"text":pending_delta}))
++                    .await?;
++                pending_delta.clear();
++            }
+             if job.kind == "writeup" {
+                 let mut final_turn = String::new();
+                 for message in event["messages"].as_array().into_iter().flatten().rev() {
+-- 
+2.54.0.windows.1
+

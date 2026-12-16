@@ -1,0 +1,26 @@
+From 52dc3b0270a9b628891fc3a89333b003dc071684 Mon Sep 17 00:00:00 2001
+From: Bornsobig <Bornsobig@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:26:25 +0800
+Subject: [PATCH 2/6] fix(ctf): do not stall when cost coverage is unknown
+
+Keep scheduling new model calls when the invocation cost ledger cannot prove complete coverage. Record the coverage warning, but remove the continue that suspended the run indefinitely.
+---
+ crates/server/src/runs/ctf/coordinator.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/server/src/runs/ctf/coordinator.rs b/crates/server/src/runs/ctf/coordinator.rs
+index 28805a8..e39ee45 100644
+--- a/crates/server/src/runs/ctf/coordinator.rs
++++ b/crates/server/src/runs/ctf/coordinator.rs
+@@ -831,7 +831,7 @@ pub(super) async fn run(
+                             );
+                         }
+                     }
+-                    continue;
++                    // muteki-patch: do not block new model calls forever on unknown cost coverage
+                 }
+                 Err(error) => {
+                     emit_event(
+-- 
+2.54.0.windows.1
+

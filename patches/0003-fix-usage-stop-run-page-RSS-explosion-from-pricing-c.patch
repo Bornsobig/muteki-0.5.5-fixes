@@ -1,0 +1,980 @@
+From 721a8de7ca2eb0f2af2357dae122376c1103c8ec Mon Sep 17 00:00:00 2001
+From: Bornsobig <Bornsobig@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:26:29 +0800
+Subject: [PATCH 3/6] fix(usage): stop run-page RSS explosion from pricing
+ cache rebuilds
+
+The run page calls three /api/usage variants. Every call decoded the 10.6 MB pricing snapshot into a large serde_json Value tree, even when the in-memory cache was valid; a failed public-feed refresh could block for 10 seconds and rewrite the snapshot.
+
+Changes: serve a valid cache immediately, refresh expired pricing in one background task, record failures with a small SQL json_set update, cache compact typed rate rows, decode the raw snapshot without a full intermediate Value tree, serialize usage responses before trimming released glibc pages.
+
+Validated: run-0015 page stayed around 175-195 MiB instead of growing past 1 GiB; cold usage latency dropped from about 10.9 s to about 0.25 s.
+---
+ crates/server/src/compat.rs                   |  30 +-
+ .../src/operations_api/workbench_dispatch.rs  |   7 +-
+ crates/server/src/pricing_read.rs             | 671 +++++++++++++++---
+ crates/server/src/store.rs                    |  42 ++
+ 4 files changed, 626 insertions(+), 124 deletions(-)
+
+diff --git a/crates/server/src/compat.rs b/crates/server/src/compat.rs
+index 966b5a5..cc9dca7 100644
+--- a/crates/server/src/compat.rs
++++ b/crates/server/src/compat.rs
+@@ -10,6 +10,29 @@ use serde_json::{Value, json};
+ use std::sync::Arc;
+ 
+ type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
++
++pub(crate) struct TrimmedJson(pub(crate) Value);
++
++impl axum::response::IntoResponse for TrimmedJson {
++    fn into_response(self) -> axum::response::Response {
++        let body = match serde_json::to_vec(&self.0) {
++            Ok(body) => body,
++            Err(_) => {
++                return axum::response::Response::builder()
++                    .status(StatusCode::INTERNAL_SERVER_ERROR)
++                    .header(axum::http::header::CONTENT_TYPE, "application/json")
++                    .body(axum::body::Body::from(r#"{"detail":"Could not encode usage response"}"#))
++                    .expect("static JSON error response");
++            }
++        };
++        drop(self);
++        crate::pricing_read::release_unused_heap();
++        axum::response::Response::builder()
++            .header(axum::http::header::CONTENT_TYPE, "application/json")
++            .body(axum::body::Body::from(body))
++            .expect("static JSON response headers")
++    }
++}
+ fn internal(_: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+     (
+         StatusCode::INTERNAL_SERVER_ERROR,
+@@ -974,7 +997,7 @@ pub(crate) async fn put_model_endpoint(
+ pub(crate) async fn usage(
+     State(state): State<Arc<AppState>>,
+     Query(query): Query<std::collections::HashMap<String, String>>,
+-) -> ApiResult {
++) -> Result<TrimmedJson, (StatusCode, Json<Value>)> {
+     let parse = |key: &str, default: usize| -> Result<usize, (StatusCode, Json<Value>)> {
+         query
+             .get(key)
+@@ -1107,9 +1130,8 @@ pub(crate) async fn usage(
+         .duration_since(std::time::UNIX_EPOCH)
+         .map_err(internal)?
+         .as_secs_f64();
+-    Ok(Json(
+-        json!({"as_of":now,"scope":query,"totals":totals,"groups":groups,"series":series,"records":records,"count":count,"offset":offset,"limit":limit}),
+-    ))
++    let response = json!({"as_of":now,"scope":query,"totals":totals,"groups":groups,"series":series,"records":records,"count":count,"offset":offset,"limit":limit});
++    Ok(TrimmedJson(response))
+ }
+ 
+ pub(crate) async fn import_usage_history(State(state): State<Arc<AppState>>) -> ApiResult {
+diff --git a/crates/server/src/operations_api/workbench_dispatch.rs b/crates/server/src/operations_api/workbench_dispatch.rs
+index e7bc438..a6b42f3 100644
+--- a/crates/server/src/operations_api/workbench_dispatch.rs
++++ b/crates/server/src/operations_api/workbench_dispatch.rs
+@@ -584,9 +584,10 @@ pub(super) async fn query(state: &Arc<AppState>, envelope: &Value) -> Result<Val
+                     &["limit", "offset", "days", "engine", "provider", "run_id", "thread_id"],
+                 );
+                 q.entry("limit".into()).or_insert_with(|| "50".into());
+-                let Json(v) = crate::compat::usage(State(state.clone()), Query(q))
+-                    .await
+-                    .map_err(api_err)?;
++                let crate::compat::TrimmedJson(v) =
++                    crate::compat::usage(State(state.clone()), Query(q))
++                        .await
++                        .map_err(api_err)?;
+                 out.insert("usage".into(), v);
+             }
+             if matches!(section, "all" | "usage_settings") {
+diff --git a/crates/server/src/pricing_read.rs b/crates/server/src/pricing_read.rs
+index 887da8d..f5c8791 100644
+--- a/crates/server/src/pricing_read.rs
++++ b/crates/server/src/pricing_read.rs
+@@ -15,6 +15,7 @@
+ //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ //! SOFTWARE.
+ use crate::store::Store;
++use serde::Deserialize;
+ use serde_json::{Value, json};
+ use sha2::{Digest, Sha256};
+ use std::collections::{BTreeMap, BTreeSet};
+@@ -28,7 +29,7 @@ type PricingFingerprint = (
+ 
+ struct CachedPricing {
+     fingerprint: PricingFingerprint,
+-    rates: Arc<BTreeMap<String, Value>>,
++    rates: Arc<BTreeMap<String, ModelRate>>,
+     fetched_at: Option<f64>,
+     generated_at: Value,
+     last_attempt_at: Value,
+@@ -44,6 +45,16 @@ fn pricing_cache() -> &'static RwLock<Option<CachedPricing>> {
+     PRICING_CACHE.get_or_init(|| RwLock::new(None))
+ }
+ 
++#[cfg(target_env = "gnu")]
++pub fn release_unused_heap() {
++    unsafe {
++        libc::malloc_trim(0);
++    }
++}
++
++#[cfg(not(target_env = "gnu"))]
++pub fn release_unused_heap() {}
++
+ const RATE_URL: &str =
+     "https://raw.githubusercontent.com/jiayuqi7813/model-prices/main/prices.json";
+ const LIVE_COLLECTION: &str = "pricing_live_cache";
+@@ -87,7 +98,7 @@ fn validate_feed(document: &Value) -> Result<(), String> {
+ fn selected_snapshot(
+     store: &Store,
+     live: &Value,
+-) -> rusqlite::Result<(Value, BTreeMap<String, Value>)> {
++) -> rusqlite::Result<(Value, BTreeMap<String, ModelRate>)> {
+     if validate_feed(&live["document"]).is_ok() {
+         return Ok((live.clone(), parse_rates(&live["document"])));
+     }
+@@ -163,21 +174,104 @@ fn publish_attempt(
+     }
+     Ok(())
+ }
++fn cache_satisfies_refresh(
++    store: &Store,
++    refresh: bool,
++    at: f64,
++) -> rusqlite::Result<bool> {
++    let (rates, meta) = rates(store)?;
++    Ok(!refresh_is_due(&meta, rates.is_empty(), refresh, at))
++}
++
++fn refresh_is_due(meta: &Value, rates_empty: bool, refresh: bool, at: f64) -> bool {
++    if meta["last_attempt_at"]
++        .as_f64()
++        .is_some_and(|last| at - last < 60.0)
++    {
++        return false;
++    }
++    let max_age = if refresh { 60.0 } else { 86400.0 };
++    !(meta["source"].as_str() == Some(RATE_URL)
++        && !rates_empty
++        && meta["fetched_at"]
++            .as_f64()
++            .is_some_and(|last| at - last < max_age))
++}
++
++fn record_background_failure(store: &Store, at: f64, message: &str) -> rusqlite::Result<()> {
++    store.record_pricing_refresh_failure(LIVE_COLLECTION, LIVE_KEY, at, message)?;
++    if let Ok(fingerprint) = store.pricing_fingerprint(
++        LIVE_COLLECTION,
++        LIVE_KEY,
++        "import_metadata",
++        "_usage_model_rates.json",
++    ) && let Ok(mut guard) = pricing_cache().write()
++        && let Some(cached) = guard.as_mut()
++    {
++        cached.fingerprint = fingerprint;
++        cached.last_attempt_at = json!(at);
++        cached.live_error = Some(message.to_owned());
++    }
++    Ok(())
++}
++
+ /// Synchronize the fixed public feed before catalog/resolve reads. `refresh`
+ /// reduces cache lifetime to 60 seconds; every failed attempt also backs off 60s.
+-/// Readers keep their previous complete snapshot while an ordinary refresh runs.
+-/// On an initial load, concurrent callers join the refresh instead of quoting a
+-/// temporary empty catalog. Transport/feed failures become metadata, storage
+-/// failures are returned to the caller.
++/// A complete cached snapshot is returned immediately. Routine expiry runs a
++/// single background refresh instead of rebuilding the large price map on the
++/// latency-sensitive usage and history read paths.
+ pub async fn ensure(store: &Store, refresh: bool) -> rusqlite::Result<()> {
+-    let _guard = match REFRESH_LOCK.try_lock() {
+-        Ok(guard) => guard,
+-        Err(_) if !refresh && !rates(store)?.0.is_empty() => return Ok(()),
+-        Err(_) => REFRESH_LOCK.lock().await,
+-    };
++    let at = now();
++    if !refresh {
++        let (rates, meta) = rates(store)?;
++        if !rates.is_empty() {
++            if refresh_is_due(&meta, false, false, at)
++                && let Ok(lock) = REFRESH_LOCK.try_lock()
++            {
++                let background_store = store.clone();
++                tokio::spawn(async move {
++                    let _lock = lock;
++                    let attempted_at = now();
++                    match fetch_feed().await {
++                        Ok(document) => {
++                            let snapshot = json!({
++                                "source": RATE_URL,
++                                "document": document,
++                                "fetched_at": attempted_at,
++                                "last_attempt_at": attempted_at,
++                                "last_error": null
++                            });
++                            match background_store.put(LIVE_COLLECTION, LIVE_KEY, &snapshot) {
++                                Ok(()) => {
++                                    if let Ok(mut guard) = pricing_cache().write() {
++                                        *guard = None;
++                                    }
++                                }
++                                Err(error) => {
++                                    tracing::warn!(%error, "Could not cache refreshed pricing feed");
++                                }
++                            }
++                        }
++                        Err(message) => {
++                            if let Err(error) =
++                                record_background_failure(&background_store, attempted_at, &message)
++                            {
++                                tracing::warn!(%error, "Could not record pricing refresh failure");
++                            }
++                        }
++                    }
++                });
++            }
++            return Ok(());
++        }
++    }
++    let _guard = REFRESH_LOCK.lock().await;
++    let at = now();
++    if cache_satisfies_refresh(store, refresh, at)? {
++        return Ok(());
++    }
+     let live = store.get(LIVE_COLLECTION, LIVE_KEY)?.unwrap_or(Value::Null);
+     let (snapshot, _) = selected_snapshot(store, &live)?;
+-    let at = now();
+     if should_refresh(&snapshot, &live, refresh, at) {
+         let result = fetch_feed().await;
+         publish_attempt(store, live, result, at)?;
+@@ -257,7 +351,7 @@ fn first_party_prefixes(model: &str) -> &'static [&'static str] {
+         &[]
+     }
+ }
+-fn resolve_droid_base(rates: &BTreeMap<String, Value>, raw_model: &str) -> Option<String> {
++fn resolve_droid_base(rates: &BTreeMap<String, ModelRate>, raw_model: &str) -> Option<String> {
+     if rates.contains_key(raw_model) {
+         return Some(raw_model.to_owned());
+     }
+@@ -390,80 +484,389 @@ pub fn write_config(
+     }
+ }
+ 
+-fn tier(raw: &Value, suffix: &str) -> Option<Value> {
+-    for key in ["input_cost_per_token", "output_cost_per_token"] {
+-        let scaled = number(&raw[format!("{key}{suffix}")])? * 1e6;
+-        if !scaled.is_finite() {
+-            return None;
++const MISSING_RATE: f64 = f64::NAN;
++
++#[derive(Clone, Copy, Debug)]
++struct PricingTier {
++    input: f64,
++    output: f64,
++    cache_read: f64,
++    cache_write: f64,
++}
++
++impl PricingTier {
++    const fn empty() -> Self {
++        Self {
++            input: MISSING_RATE,
++            output: MISSING_RATE,
++            cache_read: MISSING_RATE,
++            cache_write: MISSING_RATE,
++        }
++    }
++
++    fn is_present(self) -> bool {
++        self.input.is_finite() && self.output.is_finite()
++    }
++
++    fn scaled(self, factor: f64) -> Self {
++        Self {
++            input: self.input * factor,
++            output: self.output * factor,
++            cache_read: self.cache_read * factor,
++            cache_write: self.cache_write * factor,
++        }
++    }
++
++    fn json(self) -> Value {
++        json!({
++            "input": if self.input.is_finite() { json!(self.input) } else { Value::Null },
++            "output": if self.output.is_finite() { json!(self.output) } else { Value::Null },
++            "cache_read": if self.cache_read.is_finite() { json!(self.cache_read) } else { Value::Null },
++            "cache_write": if self.cache_write.is_finite() { json!(self.cache_write) } else { Value::Null }
++        })
++    }
++}
++
++#[derive(Clone, Debug)]
++struct CursorPricing {
++    fast_model_id: Box<str>,
++    variant: Box<str>,
++    long_context_threshold_input_tokens: Option<f64>,
++    long_context_model_id: Box<str>,
++    short_context_model_id: Box<str>,
++}
++
++#[derive(Clone, Debug)]
++struct ModelRate {
++    standard: PricingTier,
++    fast: PricingTier,
++    ultrafast: PricingTier,
++    flex: PricingTier,
++    long_context: PricingTier,
++    cursor: Option<Box<CursorPricing>>,
++    subscription_unknown: bool,
++}
++
++impl ModelRate {
++    fn new(standard: PricingTier) -> Self {
++        Self {
++            standard,
++            fast: PricingTier::empty(),
++            ultrafast: PricingTier::empty(),
++            flex: PricingTier::empty(),
++            long_context: PricingTier::empty(),
++            cursor: None,
++            subscription_unknown: false,
+         }
+     }
+-    let mut rates = json!({});
+-    for (field, key) in FIELDS {
+-        rates[field] = number(&raw[format!("{key}{suffix}")])
+-            .and_then(|n| {
+-                let n = n * 1e6;
+-                n.is_finite().then_some(n)
+-            })
+-            .map_or(Value::Null, |n| json!(n));
++
++    fn subscription_unknown() -> Self {
++        let mut row = Self::new(PricingTier::empty());
++        row.subscription_unknown = true;
++        row
++    }
++
++    fn tier(&self, name: &str) -> Option<PricingTier> {
++        let tier = match name {
++            "standard" => self.standard,
++            "fast" => self.fast,
++            "ultrafast" => self.ultrafast,
++            "flex" => self.flex,
++            "long_context" => self.long_context,
++            _ => PricingTier::empty(),
++        };
++        tier.is_present().then_some(tier)
++    }
++}
++
++fn scaled_rate(raw: &Value, key: &str, suffix: &str) -> Option<f64> {
++    number(&raw[format!("{key}{suffix}")])
++        .map(|value| value * 1e6)
++        .filter(|value| value.is_finite())
++}
++
++fn tier(raw: &Value, suffix: &str) -> Option<PricingTier> {
++    let input = scaled_rate(raw, "input_cost_per_token", suffix)?;
++    let output = scaled_rate(raw, "output_cost_per_token", suffix)?;
++    Some(PricingTier {
++        input,
++        output,
++        cache_read: scaled_rate(raw, "cache_read_input_token_cost", suffix)
++            .unwrap_or(MISSING_RATE),
++        cache_write: scaled_rate(raw, "cache_creation_input_token_cost", suffix)
++            .unwrap_or(MISSING_RATE),
++    })
++}
++
++#[derive(Default, Deserialize)]
++#[serde(default)]
++struct RawProvider {
++    fast: Option<Value>,
++}
++
++#[derive(Default, Deserialize)]
++#[serde(default)]
++struct RawModel {
++    #[serde(rename = "input_cost_per_token")]
++    input: Option<Value>,
++    #[serde(rename = "output_cost_per_token")]
++    output: Option<Value>,
++    #[serde(rename = "cache_read_input_token_cost")]
++    cache_read: Option<Value>,
++    #[serde(rename = "cache_creation_input_token_cost")]
++    cache_write: Option<Value>,
++    #[serde(rename = "input_cost_per_token_priority")]
++    input_priority: Option<Value>,
++    #[serde(rename = "output_cost_per_token_priority")]
++    output_priority: Option<Value>,
++    #[serde(rename = "cache_read_input_token_cost_priority")]
++    cache_read_priority: Option<Value>,
++    #[serde(rename = "cache_creation_input_token_cost_priority")]
++    cache_write_priority: Option<Value>,
++    #[serde(rename = "input_cost_per_token_ultrafast")]
++    input_ultrafast: Option<Value>,
++    #[serde(rename = "output_cost_per_token_ultrafast")]
++    output_ultrafast: Option<Value>,
++    #[serde(rename = "cache_read_input_token_cost_ultrafast")]
++    cache_read_ultrafast: Option<Value>,
++    #[serde(rename = "cache_creation_input_token_cost_ultrafast")]
++    cache_write_ultrafast: Option<Value>,
++    #[serde(rename = "input_cost_per_token_flex")]
++    input_flex: Option<Value>,
++    #[serde(rename = "output_cost_per_token_flex")]
++    output_flex: Option<Value>,
++    #[serde(rename = "cache_read_input_token_cost_flex")]
++    cache_read_flex: Option<Value>,
++    #[serde(rename = "cache_creation_input_token_cost_flex")]
++    cache_write_flex: Option<Value>,
++    #[serde(rename = "input_cost_per_token_above_200k_tokens")]
++    input_above: Option<Value>,
++    #[serde(rename = "output_cost_per_token_above_200k_tokens")]
++    output_above: Option<Value>,
++    #[serde(rename = "cache_read_input_token_cost_above_200k_tokens")]
++    cache_read_above: Option<Value>,
++    #[serde(rename = "cache_creation_input_token_cost_above_200k_tokens")]
++    cache_write_above: Option<Value>,
++    #[serde(rename = "provider_specific_entry")]
++    provider_specific_entry: Option<RawProvider>,
++    #[serde(rename = "_cursor_pricing")]
++    cursor_pricing: Option<Value>,
++    #[serde(rename = "schema_version")]
++    schema_version: Option<Value>,
++    #[serde(rename = "generated_at")]
++    generated_at: Option<Value>,
++}
++
++fn scaled_value(value: Option<&Value>) -> Option<f64> {
++    value
++        .and_then(number)
++        .map(|number| number * 1e6)
++        .filter(|number| number.is_finite())
++}
++
++impl RawModel {
++    fn fields(&self, suffix: &str) -> [Option<&Value>; 4] {
++        match suffix {
++            "" => [
++                self.input.as_ref(),
++                self.output.as_ref(),
++                self.cache_read.as_ref(),
++                self.cache_write.as_ref(),
++            ],
++            "_priority" => [
++                self.input_priority.as_ref(),
++                self.output_priority.as_ref(),
++                self.cache_read_priority.as_ref(),
++                self.cache_write_priority.as_ref(),
++            ],
++            "_ultrafast" => [
++                self.input_ultrafast.as_ref(),
++                self.output_ultrafast.as_ref(),
++                self.cache_read_ultrafast.as_ref(),
++                self.cache_write_ultrafast.as_ref(),
++            ],
++            "_flex" => [
++                self.input_flex.as_ref(),
++                self.output_flex.as_ref(),
++                self.cache_read_flex.as_ref(),
++                self.cache_write_flex.as_ref(),
++            ],
++            "_above_200k_tokens" => [
++                self.input_above.as_ref(),
++                self.output_above.as_ref(),
++                self.cache_read_above.as_ref(),
++                self.cache_write_above.as_ref(),
++            ],
++            _ => [None, None, None, None],
++        }
++    }
++
++    fn tier(&self, suffix: &str) -> Option<PricingTier> {
++        let [input, output, cache_read, cache_write] = self.fields(suffix);
++        Some(PricingTier {
++            input: scaled_value(input)?,
++            output: scaled_value(output)?,
++            cache_read: scaled_value(cache_read).unwrap_or(MISSING_RATE),
++            cache_write: scaled_value(cache_write).unwrap_or(MISSING_RATE),
++        })
++    }
++
++    fn into_rate(self, key: &str) -> Option<ModelRate> {
++        let standard = self.tier("")?;
++        let mut row = ModelRate::new(standard);
++        if let Some(factor) = self
++            .provider_specific_entry
++            .as_ref()
++            .and_then(|provider| provider.fast.as_ref())
++            .and_then(number)
++            .filter(|factor| *factor > 0.0)
++        {
++            row.fast = standard.scaled(factor);
++        } else if let Some(fast) = self.tier("_priority") {
++            row.fast = fast;
++        }
++        if let Some(fast) = self.tier("_ultrafast") {
++            row.ultrafast = fast;
++        }
++        if let Some(flex) = self.tier("_flex") {
++            row.flex = flex;
++        }
++        if key.starts_with("xai/grok-") || key.starts_with("grok/grok-") {
++            if let Some(long) = self.tier("_above_200k_tokens") {
++                row.long_context = long;
++            }
++        }
++        if key.starts_with("kimi-code-plan-cn/") || key.starts_with("kimi-code-plan-global/") {
++            row = ModelRate::subscription_unknown();
++        }
++        if key.starts_with("cursor/") {
++            let empty = Value::Null;
++            let cursor = self.cursor_pricing.as_ref().unwrap_or(&empty);
++            row.cursor = Some(Box::new(CursorPricing {
++                fast_model_id: text(cursor, "fast_model_id").into(),
++                variant: text(cursor, "variant").into(),
++                long_context_threshold_input_tokens: number(
++                    &cursor["long_context_threshold_input_tokens"],
++                ),
++                long_context_model_id: text(cursor, "long_context_model_id").into(),
++                short_context_model_id: text(cursor, "short_context_model_id").into(),
++            }));
++        }
++        Some(row)
+     }
+-    Some(rates)
+ }
+-fn parse_rates(document: &Value) -> BTreeMap<String, Value> {
++
++#[derive(Default, Deserialize)]
++#[serde(default)]
++struct RawSnapshot {
++    source: Option<String>,
++    fetched_at: Option<Value>,
++    last_attempt_at: Option<Value>,
++    last_error: Option<Value>,
++    document: Option<BTreeMap<String, RawModel>>,
++}
++
++struct ParsedSnapshot {
++    source: String,
++    fetched_at: Option<f64>,
++    generated_at: Value,
++    rates: BTreeMap<String, ModelRate>,
++    has_last_attempt_at: bool,
++}
++
++fn parse_compact_snapshot(mut snapshot: RawSnapshot) -> Option<ParsedSnapshot> {
++    let has_last_attempt_at = snapshot.last_attempt_at.is_some();
++    let source = snapshot
++        .source
++        .unwrap_or_else(|| "imported_saved_pricing".to_owned());
++    let fetched_at = snapshot.fetched_at.as_ref().and_then(number);
++    let document = snapshot.document.take()?;
++    let meta = document.get("_meta")?;
++    if meta.schema_version.as_ref().and_then(Value::as_u64) != Some(1)
++        || meta
++            .generated_at
++            .as_ref()
++            .and_then(generated_timestamp)
++            .is_none()
++    {
++        return None;
++    }
++    let generated_at = meta.generated_at.clone().unwrap_or(Value::Null);
++    let mut rates = BTreeMap::new();
++    for (model, raw) in document {
++        let key = model.trim().to_ascii_lowercase();
++        if key.is_empty() || key == "_meta" {
++            continue;
++        }
++        if let Some(rate) = raw.into_rate(&key) {
++            rates.insert(key, rate);
++        }
++    }
++    if rates.is_empty() {
++        return None;
++    }
++    Some(ParsedSnapshot {
++        source,
++        fetched_at,
++        generated_at,
++        rates,
++        has_last_attempt_at,
++    })
++}
++
++fn load_raw_snapshot(store: &Store) -> rusqlite::Result<Option<RawSnapshot>> {
++    Ok(store
++        .get_raw(LIVE_COLLECTION, LIVE_KEY)?
++        .and_then(|raw| serde_json::from_str::<RawSnapshot>(&raw).ok()))
++}
++
++fn parse_rates(document: &Value) -> BTreeMap<String, ModelRate> {
+     let mut rates = BTreeMap::new();
+     if let Some(doc) = document.as_object() {
+         for (model, raw) in doc {
+-            if let Some(standard) = tier(raw, "") {
+-                let mut row = json!({"standard":standard});
+-                if let Some(factor) =
+-                    number(&raw["provider_specific_entry"]["fast"]).filter(|n| *n > 0.0)
+-                {
+-                    let mut fast = row["standard"].clone();
+-                    for value in fast.as_object_mut().unwrap().values_mut() {
+-                        *value = number(value)
+-                            .and_then(|n| {
+-                                let n = n * factor;
+-                                n.is_finite().then_some(n)
+-                            })
+-                            .map_or(Value::Null, |n| json!(n));
+-                    }
+-                    row["fast"] = fast;
+-                } else if let Some(fast) = tier(raw, "_priority") {
+-                    row["fast"] = fast;
+-                }
+-                if let Some(fast) = tier(raw, "_ultrafast") {
+-                    row["ultrafast"] = fast;
+-                }
+-                if let Some(flex) = tier(raw, "_flex") {
+-                    row["flex"] = flex;
+-                }
+-                let key = model.trim().to_lowercase();
+-                if key.starts_with("xai/grok-") || key.starts_with("grok/grok-") {
+-                    if let Some(long) = tier(raw, "_above_200k_tokens") {
+-                        row["long_context"] = long;
+-                    }
+-                }
+-                if key.starts_with("kimi-code-plan-cn/")
+-                    || key.starts_with("kimi-code-plan-global/")
+-                {
+-                    row = json!({"standard":{"input":null,"output":null,"cache_read":null,"cache_write":null},"pricing_status":"subscription_unknown"});
+-                }
+-                if key.starts_with("cursor/") {
+-                    let mut metadata = json!({});
+-                    for field in [
+-                        "fast_model_id",
+-                        "variant",
+-                        "long_context_threshold_input_tokens",
+-                        "long_context_model_id",
+-                        "short_context_model_id",
+-                    ] {
+-                        metadata[field] = raw["_cursor_pricing"][field].clone();
+-                    }
+-                    row["cursor_pricing"] = metadata;
+-                }
+-                if !key.is_empty() && key != "_meta" {
+-                    rates.insert(key, row);
++            let Some(standard) = tier(raw, "") else {
++                continue;
++            };
++            let mut row = ModelRate::new(standard);
++            if let Some(factor) = number(&raw["provider_specific_entry"]["fast"])
++                .filter(|value| *value > 0.0)
++            {
++                row.fast = standard.scaled(factor);
++            } else if let Some(fast) = tier(raw, "_priority") {
++                row.fast = fast;
++            }
++            if let Some(fast) = tier(raw, "_ultrafast") {
++                row.ultrafast = fast;
++            }
++            if let Some(flex) = tier(raw, "_flex") {
++                row.flex = flex;
++            }
++            let key = model.trim().to_lowercase();
++            if key.starts_with("xai/grok-") || key.starts_with("grok/grok-") {
++                if let Some(long) = tier(raw, "_above_200k_tokens") {
++                    row.long_context = long;
+                 }
+             }
++            if key.starts_with("kimi-code-plan-cn/")
++                || key.starts_with("kimi-code-plan-global/")
++            {
++                row = ModelRate::subscription_unknown();
++            }
++            if key.starts_with("cursor/") {
++                let cursor = &raw["_cursor_pricing"];
++                row.cursor = Some(Box::new(CursorPricing {
++                    fast_model_id: text(cursor, "fast_model_id").into(),
++                    variant: text(cursor, "variant").into(),
++                    long_context_threshold_input_tokens: number(
++                        &cursor["long_context_threshold_input_tokens"],
++                    ),
++                    long_context_model_id: text(cursor, "long_context_model_id").into(),
++                    short_context_model_id: text(cursor, "short_context_model_id").into(),
++                }));
++            }
++            if !key.is_empty() && key != "_meta" {
++                rates.insert(key, row);
++            }
+         }
+     }
+     rates
+@@ -529,7 +932,7 @@ fn describe_snapshot_parts(
+         "refresh_supported":true,"read_only":true,"historical":imported,
+         "message":message})
+ }
+-fn rates(store: &Store) -> rusqlite::Result<(Arc<BTreeMap<String, Value>>, Value)> {
++fn rates(store: &Store) -> rusqlite::Result<(Arc<BTreeMap<String, ModelRate>>, Value)> {
+     let fingerprint = store.pricing_fingerprint(
+         LIVE_COLLECTION,
+         LIVE_KEY,
+@@ -552,19 +955,42 @@ fn rates(store: &Store) -> rusqlite::Result<(Arc<BTreeMap<String, Value>>, Value
+         );
+         return Ok((Arc::clone(&cached.rates), meta));
+     }
+-    let live = store.get(LIVE_COLLECTION, LIVE_KEY)?.unwrap_or(Value::Null);
+-    let (saved, parsed) = selected_snapshot(store, &live)?;
++    let live_snapshot = load_raw_snapshot(store)?.unwrap_or_default();
++    let last_attempt_at = live_snapshot.last_attempt_at.clone().unwrap_or(Value::Null);
++    let live_error = live_snapshot
++        .last_error
++        .as_ref()
++        .and_then(Value::as_str)
++        .map(str::to_owned);
++    let selected = parse_compact_snapshot(live_snapshot).or_else(|| {
++        store
++            .get_raw("import_metadata", "_usage_model_rates.json")
++            .ok()
++            .flatten()
++            .and_then(|raw| serde_json::from_str::<RawSnapshot>(&raw).ok())
++            .and_then(parse_compact_snapshot)
++    });
++    let (saved_source, fetched_at, generated_at, parsed, has_last_attempt_at) =
++        if let Some(snapshot) = selected {
++            (
++                snapshot.source,
++                snapshot.fetched_at,
++                snapshot.generated_at,
++                snapshot.rates,
++                snapshot.has_last_attempt_at,
++            )
++        } else {
++            (
++                "imported_saved_pricing".to_owned(),
++                None,
++                Value::Null,
++                BTreeMap::new(),
++                false,
++            )
++        };
+     let available = !parsed.is_empty();
+     let rates_arc = Arc::new(parsed);
+-    let fetched_at = saved["fetched_at"].as_f64();
+-    let generated_at = saved["document"]["_meta"]["generated_at"].clone();
+-    let last_attempt_at = live["last_attempt_at"].clone();
+-    let saved_source = saved["source"]
+-        .as_str()
+-        .unwrap_or("imported_saved_pricing")
+-        .to_owned();
+-    let has_last_attempt_at = saved.get("last_attempt_at").is_some();
+-    let live_error = live["last_error"].as_str().map(str::to_owned);
++    release_unused_heap();
+     let meta = describe_snapshot_parts(
+         fetched_at,
+         &generated_at,
+@@ -607,10 +1033,14 @@ pub fn catalog(store: &Store, search: &str, selected_engine: &str) -> rusqlite::
+         .map(|(key, row)| {
+             let tiers: Vec<_> = ["standard", "fast", "ultrafast", "flex"]
+                 .into_iter()
+-                .filter(|tier| row.get(*tier).is_some())
++                .filter(|tier| row.tier(tier).is_some())
+                 .collect();
+-            json!({"model":key,"status":row["pricing_status"].as_str().unwrap_or("catalog"),
+-                "rates":row["standard"],"tiers":tiers})
++            json!({
++                "model": key,
++                "status": if row.subscription_unknown { "subscription_unknown" } else { "catalog" },
++                "rates": row.standard.json(),
++                "tiers": tiers
++            })
+         })
+         .collect();
+     let select = |kind| -> rusqlite::Result<Vec<Value>> {
+@@ -869,7 +1299,7 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
+             result["status"] = json!(if !candidates.is_empty()
+                 && candidates
+                     .iter()
+-                    .all(|k| rates[k]["pricing_status"] == "subscription_unknown")
++                    .all(|k| rates[k].subscription_unknown)
+             {
+                 "subscription_unknown"
+             } else if candidates.len() > 1 {
+@@ -881,7 +1311,7 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
+             continue;
+         };
+         result["catalog_model"] = json!(key);
+-        if rate["pricing_status"] == "subscription_unknown" {
++        if rate.subscription_unknown {
+             result["status"] = json!("subscription_unknown");
+             results.push(result);
+             continue;
+@@ -896,31 +1326,38 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
+         let resolved_speed = effective_speed.as_str();
+         let mut unknown = false;
+         if eng == "cursor" {
+-            let meta = &rate["cursor_pricing"];
+-            if (!cursor_speed_explicit && !text(meta, "fast_model_id").is_empty())
++            let initial_cursor = rate.cursor.as_deref();
++            let fast_model_id = initial_cursor
++                .map(|meta| meta.fast_model_id.as_ref())
++                .unwrap_or("");
++            let variant = initial_cursor
++                .map(|meta| meta.variant.as_ref())
++                .unwrap_or("");
++            if (!cursor_speed_explicit && !fast_model_id.is_empty())
+                 || !["standard", "fast"].contains(&resolved_speed)
+             {
+                 unknown = true;
+             }
+-            if resolved_speed == "fast" && !text(meta, "variant").contains("fast") {
+-                if let Some(next) = rates.get(&format!("cursor/{}", text(meta, "fast_model_id"))) {
++            if resolved_speed == "fast" && !variant.contains("fast") {
++                if let Some(next) = rates.get(&format!("cursor/{fast_model_id}")) {
+                     rate = next;
+                 } else {
+                     unknown = true;
+                 }
+             }
+-            if let Some(threshold) =
+-                number(&rate["cursor_pricing"]["long_context_threshold_input_tokens"])
++            if let Some(threshold) = rate
++                .cursor
++                .as_deref()
++                .and_then(|meta| meta.long_context_threshold_input_tokens)
+             {
+                 if let Some(tokens) = prompt.or(cursor_context_tokens) {
+-                    let target = text(
+-                        &rate["cursor_pricing"],
++                    let target = rate.cursor.as_deref().map_or("", |meta| {
+                         if tokens > threshold {
+-                            "long_context_model_id"
++                            meta.long_context_model_id.as_ref()
+                         } else {
+-                            "short_context_model_id"
+-                        },
+-                    );
++                            meta.short_context_model_id.as_ref()
++                        }
++                    });
+                     if !target.is_empty() {
+                         if let Some(next) = rates.get(&format!("cursor/{target}")) {
+                             rate = next;
+@@ -933,9 +1370,9 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
+                 }
+             }
+         }
+-        let tier = if eng == "cursor" {
++        let tier_name = if eng == "cursor" {
+             "standard"
+-        } else if rate.get("long_context").is_some() && prompt.unwrap_or(0.0) > 200000.0 {
++        } else if rate.tier("long_context").is_some() && prompt.unwrap_or(0.0) > 200000.0 {
+             if resolved_speed == "standard" {
+                 "long_context"
+             } else {
+@@ -944,11 +1381,11 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
+         } else {
+             resolved_speed
+         };
+-        if unknown || rate.get(tier).is_none() {
+-            result["status"] = json!("unknown-tier");
+-        } else {
++        if let Some(tier) = (!unknown).then(|| rate.tier(tier_name)).flatten() {
+             result["status"] = json!("catalog");
+-            result["rates"] = rate[tier].clone();
++            result["rates"] = tier.json();
++        } else {
++            result["status"] = json!("unknown-tier");
+         }
+         results.push(result);
+     }
+@@ -974,9 +1411,9 @@ mod refresh_tests {
+         let document = feed();
+         validate_feed(&document).unwrap();
+         let rows = parse_rates(&document);
+-        assert_eq!(rows["provider/model"]["standard"]["input"], 2.0);
+-        assert_eq!(rows["provider/model"]["fast"]["output"], 8.0);
+-        assert!(rows["provider/model"]["standard"]["cache_write"].is_null());
++        assert_eq!(rows["provider/model"].standard.input, 2.0);
++        assert_eq!(rows["provider/model"].fast.output, 8.0);
++        assert!(rows["provider/model"].standard.cache_write.is_nan());
+         for metadata in [
+             json!({"schema_version":2,"generated_at":"2026-10-29"}),
+             json!({"schema_version":1.0,"generated_at":"2026-10-29"}),
+@@ -1005,7 +1442,7 @@ mod refresh_tests {
+         assert!(should_refresh(&Value::Null, &Value::Null, false, attempt));
+         publish_attempt(&store, Value::Null, Err("HTTP 503".into()), attempt).unwrap();
+         let (rows, meta) = rates(&store).unwrap();
+-        assert_eq!(rows["provider/model"]["standard"]["input"], 2.0);
++        assert_eq!(rows["provider/model"].standard.input, 2.0);
+         assert_eq!(meta["status"], "cached");
+         assert_eq!(meta["last_error"], "HTTP 503");
+         let failed = store.get(LIVE_COLLECTION, LIVE_KEY).unwrap().unwrap();
+diff --git a/crates/server/src/store.rs b/crates/server/src/store.rs
+index ae88691..413a16c 100644
+--- a/crates/server/src/store.rs
++++ b/crates/server/src/store.rs
+@@ -838,6 +838,30 @@ impl Store {
+             .optional()?;
+         Ok((self.store_id, live, imported))
+     }
++    pub(crate) fn record_pricing_refresh_failure(
++        &self,
++        live_col: &str,
++        live_key: &str,
++        at: f64,
++        message: &str,
++    ) -> rusqlite::Result<()> {
++        let _connection_gate = self.document_gate.lock();
++        let conn = self
++            .connection
++            .lock()
++            .map_err(|_| rusqlite::Error::InvalidQuery)?;
++        conn.execute(
++            "INSERT INTO documents(collection,id,value)
++             VALUES(?1,?2,json_object('last_attempt_at',?3,'last_error',?4))
++             ON CONFLICT(collection,id) DO UPDATE SET value=json_set(
++               CASE WHEN json_valid(value) AND json_type(value)='object' THEN value ELSE '{}' END,
++               '$.last_attempt_at',?3,'$.last_error',?4
++             )",
++            params![live_col, live_key, at, message],
++        )?;
++        Ok(())
++    }
++
+     pub(crate) fn read_committed(&self, collection: &str, id: &str) -> rusqlite::Result<Option<Value>> {
+         let Some(connection) = &self.snapshot_connection else {
+             return self.get(collection, id);
+@@ -883,6 +907,24 @@ impl Store {
+             |row| row.get(0),
+         )
+     }
++    pub(crate) fn get_raw(
++        &self,
++        collection: &str,
++        id: &str,
++    ) -> rusqlite::Result<Option<String>> {
++        let _connection_gate = self.document_gate.lock();
++        let conn = self
++            .connection
++            .lock()
++            .map_err(|_| rusqlite::Error::InvalidQuery)?;
++        conn.query_row(
++            "SELECT value FROM documents WHERE collection=?1 AND id=?2",
++            params![collection, id],
++            |row| row.get(0),
++        )
++        .optional()
++    }
++
+     pub fn get(&self, collection: &str, id: &str) -> rusqlite::Result<Option<Value>> {
+         let _connection_gate=self.document_gate.lock();
+         let conn = self
+-- 
+2.54.0.windows.1
+

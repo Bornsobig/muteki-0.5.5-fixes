@@ -1,0 +1,41 @@
+From 3b7b13ef4e91a3919e3011935e89d25ce21ca638 Mon Sep 17 00:00:00 2001
+From: Bornsobig <Bornsobig@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:26:33 +0800
+Subject: [PATCH 4/6] feat(ctf): raise automatic per-task concurrency cap from
+ 3 to 4
+
+The backend launch config clamped every CTF run to three workers and the settings UI rendered the same hard-coded cap. Raise both to four so a single task can consume the tuned four-worker node capacity. Runtime quotas remain independently enforceable.
+---
+ apps/frontend/components/worker-settings/SchedulingSection.tsx | 2 +-
+ crates/server/src/runs/launch_config.rs                        | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/apps/frontend/components/worker-settings/SchedulingSection.tsx b/apps/frontend/components/worker-settings/SchedulingSection.tsx
+index a73f2de..63f25ce 100644
+--- a/apps/frontend/components/worker-settings/SchedulingSection.tsx
++++ b/apps/frontend/components/worker-settings/SchedulingSection.tsx
+@@ -5,7 +5,7 @@ import { NumberField } from "@/components/NumberField";
+ import { SettingsNote, SettingsRow, SettingsSection } from "@/components/settings/primitives";
+ import type { WorkerSettings } from "@/lib/useRun";
+ 
+-export const CTF_AUTO_CONCURRENCY = 3;
++export const CTF_AUTO_CONCURRENCY = 4;
+ 
+ export type SchedulingPatch = Partial<{
+   maxTotal: number; wallClock: number; costBudget: number;
+diff --git a/crates/server/src/runs/launch_config.rs b/crates/server/src/runs/launch_config.rs
+index ce331f5..598d4e0 100644
+--- a/crates/server/src/runs/launch_config.rs
++++ b/crates/server/src/runs/launch_config.rs
+@@ -167,7 +167,7 @@ pub(super) fn resolve(state:&AppState,run_id:&str,run:&Value,request:&Value,chal
+         let resolved=config[key].clone();config["stage_policy"][section][key]=resolved;
+     }
+     config["cold_start"]=json!(!continuing && request["cold_start"]!=false);
+-    if mode=="ctf"{config["max_workers"]=json!(config["max_workers"].as_u64().unwrap_or(3).min(3).max(1));}
++    if mode=="ctf"{config["max_workers"]=json!(config["max_workers"].as_u64().unwrap_or(4).min(4).max(1));}
+     if !config["max_workers"].as_u64().is_some_and(|n|n>0){return Err("max_workers must be a positive integer".into());}
+     container_exec::resolve_worker_resource_limits(Some(&config))?;
+     if request.get("execution_budget").is_none(){config.as_object_mut().unwrap().remove("execution_budget");}
+-- 
+2.54.0.windows.1
+
